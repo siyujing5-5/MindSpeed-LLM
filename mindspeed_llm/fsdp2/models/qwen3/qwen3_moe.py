@@ -173,6 +173,16 @@ class Qwen3MoeExperts(nn.Module):
 
         self.down_proj = torch.nn.Parameter(
             torch.empty(self.num_experts * self.intermediate_size, self.hidden_dim))
+
+        # Optional bias (Qwen3 default: no bias, but add support for bias-enabled variants)
+        add_bias = getattr(config, 'add_bias_linear', False)
+        self.has_bias = add_bias
+        if add_bias:
+            self.gate_up_proj_bias = torch.nn.Parameter(
+                torch.empty(self.num_experts, 2 * self.intermediate_size))
+            self.down_proj_bias = torch.nn.Parameter(
+                torch.empty(self.num_experts, self.hidden_dim))
+
         self.act_fn = ACT2FN[config.hidden_act]
 
     def forward(self, hidden_states, routing_weights=None, selected_experts=None):
@@ -181,9 +191,23 @@ class Qwen3MoeExperts(nn.Module):
         permuted_hidden_states, row_ids_map = npu_moe_token_permute(hidden_states, selected_experts.to(torch.int32))
         tokens_per_expert = torch.histc(selected_experts, bins=self.num_experts, min=0, max=self.num_experts)
 
-        fc1_output = Ops.gmm(permuted_hidden_states, gate_up_proj, tokens_per_expert, trans_b=False)
+        if self.has_bias and torch_npu is not None:
+            from mindspeed_llm.fsdp2.models.gpt_oss.modeling_gpt_oss import npu_group_gemm_with_bias, npu_group_gemm
+            # Fused add+matmul for FC1 (mirrors Megatron skip_bias_add=False)
+            fc1_output = npu_group_gemm_with_bias(
+                permuted_hidden_states, gate_up_proj, self.gate_up_proj_bias, tokens_per_expert)
+        else:
+            fc1_output = Ops.gmm(permuted_hidden_states, gate_up_proj, tokens_per_expert, trans_b=False)
+
         fc1_activation = torch_npu.npu_swiglu(fc1_output, dim=-1)
-        fc2_out = Ops.gmm(fc1_activation, down_proj, tokens_per_expert, trans_b=False)
+
+        if self.has_bias and torch_npu is not None:
+            from mindspeed_llm.fsdp2.models.gpt_oss.modeling_gpt_oss import npu_group_gemm_with_bias, npu_group_gemm
+            # Fused add+matmul for FC2
+            fc2_out = npu_group_gemm_with_bias(
+                fc1_activation, down_proj, self.down_proj_bias, tokens_per_expert)
+        else:
+            fc2_out = Ops.gmm(fc1_activation, down_proj, tokens_per_expert, trans_b=False)
 
         # unpermute
         output = npu_moe_token_unpermute(fc2_out, row_ids_map, probs=routing_weights)
@@ -195,11 +219,27 @@ class Qwen3MoeExperts(nn.Module):
         gate_up_proj = gate_up_proj.view(self.num_local_experts, self.hidden_dim, -1)
         down_proj = down_proj.view(self.num_local_experts, -1, self.hidden_dim)
 
-        fc1_output = Ops.gmm(hidden_states, gate_up_proj, tokens_per_expert, trans_b=False)
+        if self.has_bias and torch_npu is not None:
+            from mindspeed_llm.fsdp2.models.gpt_oss.modeling_gpt_oss import npu_group_gemm_with_bias, npu_group_gemm
+            gate_up_bias = self.gate_up_proj_bias.to_local().to(torch.bfloat16) \
+                if hasattr(self, 'gate_up_proj_bias') else None
+            down_bias = self.down_proj_bias.to_local().to(torch.bfloat16) \
+                if hasattr(self, 'down_proj_bias') else None
+
+            fc1_output = npu_group_gemm_with_bias(
+                hidden_states, gate_up_proj, gate_up_bias, tokens_per_expert)
+        else:
+            fc1_output = Ops.gmm(hidden_states, gate_up_proj, tokens_per_expert, trans_b=False)
 
         fc1_activation = torch_npu.npu_swiglu(fc1_output, dim=-1)
 
-        fc2_out = Ops.gmm(fc1_activation, down_proj, tokens_per_expert, trans_b=False)
+        if self.has_bias and torch_npu is not None:
+            from mindspeed_llm.fsdp2.models.gpt_oss.modeling_gpt_oss import npu_group_gemm_with_bias
+            fc2_out = npu_group_gemm_with_bias(
+                fc1_activation, down_proj, down_bias, tokens_per_expert)
+        else:
+            fc2_out = Ops.gmm(fc1_activation, down_proj, tokens_per_expert, trans_b=False)
+
         return fc2_out
 
     def _view_experts_weight(self):

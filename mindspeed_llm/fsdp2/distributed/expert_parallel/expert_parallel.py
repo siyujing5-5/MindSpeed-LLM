@@ -10,6 +10,7 @@ from torch.distributed.tensor import Shard, DTensor, Replicate, distribute_tenso
 
 from mindspeed_llm.fsdp2.distributed.expert_parallel.dispatcher import get_experts_forward_fn
 from mindspeed_llm.fsdp2.distributed.expert_parallel.dispatcher_mc2 import get_experts_forward_mc2_fn
+from mindspeed_llm.fsdp2.distributed.expert_parallel.dispatcher_async import get_experts_forward_async_fn
 from mindspeed_llm.fsdp2.distributed.parallel_engine_config import EPPlanConfig
 from mindspeed.fsdp.utils.log import print_rank
 from mindspeed.fsdp.utils.str_match import module_name_match
@@ -101,6 +102,13 @@ def get_dispatcher_fn(dispatcher, ep_group):
             forward_fn = get_experts_forward_fn(ep_group, fused=True)
         elif dispatcher == 'mc2':
             forward_fn = get_experts_forward_mc2_fn(ep_group)
+        elif dispatcher.startswith('async'):
+            # 'async' or 'async:N' where N = num_chunks (default 4)
+            parts = dispatcher.split(':')
+            num_chunks = int(parts[1]) if len(parts) > 1 else 4
+            fused = len(parts) > 2 and parts[2] == 'eager'  # default fused
+            forward_fn = get_experts_forward_async_fn(
+                ep_group, fused=not fused, num_chunks=num_chunks)
 
     if forward_fn is None:
         raise RuntimeError(f'Unsupported dispatcher {dispatcher}.')
