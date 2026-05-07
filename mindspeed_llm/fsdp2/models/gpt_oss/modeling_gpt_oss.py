@@ -129,6 +129,67 @@ def npu_group_gemm(x, weight, group_list):
     return GmmFunction.apply(x, weight, group_list)
 
 
+class GmmBiasFunction(torch.autograd.Function):
+    """Grouped MatMul with fused bias addition for NPU backend.
+
+    Mirrors the Megatron/TE path where skip_bias_add=False fuses
+    the add+matmul into a single npu_grouped_matmul kernel call.
+
+    The bias tensor shape is [num_experts, out_features] and is
+    automatically broadcast by npu_grouped_matmul to match the
+    grouped output.
+    """
+
+    @staticmethod
+    def forward(ctx, x, weight, bias, group_list):
+        ctx.save_for_backward(x, weight, bias)
+        ctx.group_list = group_list
+
+        fwd_output = torch_npu.npu_grouped_matmul(
+            [x], [weight],
+            bias=[bias],
+            group_list=group_list,
+            split_item=2, group_type=0, group_list_type=1
+        )[0]
+        return fwd_output
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        input_tensor, weight, bias = ctx.saved_tensors
+        group_list = ctx.group_list
+
+        # dX = grad_output @ W^T
+        weight_t = torch.transpose(weight, 1, 2)
+        grad_input = torch_npu.npu_grouped_matmul(
+            [grad_output], [weight_t],
+            bias=None,
+            group_list=group_list,
+            split_item=2, group_type=0, group_list_type=1
+        )[0]
+
+        # dW = X^T @ grad_output (per-expert)
+        grad_weight = torch_npu.npu_grouped_matmul(
+            [input_tensor.t()], [grad_output],
+            bias=None,
+            group_list=group_list,
+            split_item=3, group_type=2, group_list_type=1
+        )[0]
+
+        # dBias = sum over token dimension
+        grad_bias = grad_output.sum(dim=0)
+
+        return grad_input, grad_weight, grad_bias, None
+
+
+def npu_group_gemm_with_bias(x, weight, bias, group_list):
+    """Grouped matmul with fused bias addition.
+
+    Fuses the matmul + bias add into a single NPU kernel call,
+    eliminating the separate repeat_interleave + element-wise add.
+    """
+    return GmmBiasFunction.apply(x, weight, bias, group_list)
+
+
 class GptOssFusedExperts(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -162,15 +223,13 @@ class GptOssFusedExperts(nn.Module):
             max=self.num_experts - 1
         ).long()
 
-        intermediate_gemm = npu_group_gemm(
+        # FC1: Fused add+matmul (mirrors Megatron skip_bias_add=False)
+        gate_up = npu_group_gemm_with_bias(
             permuted_hidden_states,
             self.gate_up_proj,
+            self.gate_up_proj_bias,
             tokens_per_expert
         )
-
-        expanded_gate_up_bias = self.gate_up_proj_bias.repeat_interleave(tokens_per_expert, dim=0)
-
-        gate_up = intermediate_gemm + expanded_gate_up_bias
 
         gate_up_view = gate_up.view(gate_up.shape[0], self.expert_dim, 2)
 
@@ -213,12 +272,13 @@ class GptOssFusedExperts(nn.Module):
             else:
                 split_list_tensor = split_list
 
-        gate_up_out = fused_grouped_matmul(hidden_states, split_list, gate_up_weights)
-    
-        # Add Bias
+        # FC1: Fused add+matmul (mirrors Megatron skip_bias_add=False)
         if gate_up_bias is not None:
-            expanded_bias = gate_up_bias.repeat_interleave(split_list_tensor, dim=0)
-            gate_up_out = gate_up_out + expanded_bias
+            gate_up_out = npu_group_gemm_with_bias(
+                hidden_states, gate_up_weights, gate_up_bias, split_list
+            )
+        else:
+            gate_up_out = npu_group_gemm(hidden_states, gate_up_weights, split_list)
     
         # --- Activation (SwiGLU) ---
         gate_up_view = gate_up_out.view(gate_up_out.shape[0], self.expert_dim, 2)
@@ -332,12 +392,18 @@ class GptOssExperts(nn.Module):
                 split_list_tensor = torch.tensor(split_list, device=hidden_states.device)
             else:
                 split_list_tensor = split_list
-        gate_up_out = eager_grouped_matmul(hidden_states, split_list, gate_up_weights)
-    
-        # Add Bias
+        # FC1: Fused add+matmul (use npu path when available, eager fallback otherwise)
         if gate_up_bias is not None:
-            expanded_bias = gate_up_bias.repeat_interleave(split_list_tensor, dim=0)
-            gate_up_out = gate_up_out + expanded_bias
+            try:
+                gate_up_out = npu_group_gemm_with_bias(
+                    hidden_states, gate_up_weights, gate_up_bias, split_list
+                )
+            except (NameError, RuntimeError):
+                gate_up_out = eager_grouped_matmul(hidden_states, split_list, gate_up_weights)
+                expanded_bias = gate_up_bias.repeat_interleave(split_list_tensor, dim=0)
+                gate_up_out = gate_up_out + expanded_bias
+        else:
+            gate_up_out = eager_grouped_matmul(hidden_states, split_list, gate_up_weights)
     
         # --- Activation (SwiGLU) ---
         gate_up_view = gate_up_out.view(gate_up_out.shape[0], self.expert_dim, 2)

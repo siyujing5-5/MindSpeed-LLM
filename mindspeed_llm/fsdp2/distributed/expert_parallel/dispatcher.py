@@ -13,6 +13,10 @@ def get_experts_forward_fn(ep_group, fused):
 
         hidden_states = hidden_states.view(-1, hidden_states_shape[-1])
         weights = (self.gate_up_proj.to_local(), self.down_proj.to_local())
+        biases = (
+            self.gate_up_proj_bias.to_local() if hasattr(self, 'gate_up_proj_bias') else None,
+            self.down_proj_bias.to_local() if hasattr(self, 'down_proj_bias') else None,
+        )
         act_fn = getattr(self, 'act_fn', None)
         num_global_experts = self.num_global_experts
         expert_ids_per_ep_rank = self.expert_ids_per_ep_rank
@@ -20,17 +24,17 @@ def get_experts_forward_fn(ep_group, fused):
         if top_k_weights.shape[-1] > top_k_index.shape[-1]:
             real_top_k_weights = torch.gather(top_k_weights, -1, top_k_index.long())
         else:
-            # top_k_weights are already [B, S, K], use directly.
             real_top_k_weights = top_k_weights
 
-        hidden_states = dispatch_mlp_combine(ep_group, fused, hidden_states, top_k_index, real_top_k_weights, weights, act_fn,
-                                             num_global_experts, expert_ids_per_ep_rank, expert_module=self)
+        hidden_states = dispatch_mlp_combine(ep_group, fused, hidden_states, top_k_index, real_top_k_weights,
+                                             weights, act_fn, num_global_experts, expert_ids_per_ep_rank,
+                                             expert_module=self, biases=biases)
         return hidden_states.view(*hidden_states_shape)
     return experts_forward
 
 
 def dispatch_mlp_combine(ep_group, fused, hidden_states, top_k_index, top_k_weights, weights, act_fn,
-                         num_global_experts, expert_ids_per_ep_rank, expert_module=None):
+                         num_global_experts, expert_ids_per_ep_rank, expert_module=None, biases=None):
 
 
     # MoE preprocess to get local/global indices and AllToAll split sizes
@@ -44,9 +48,12 @@ def dispatch_mlp_combine(ep_group, fused, hidden_states, top_k_index, top_k_weig
         hidden_states = expert_module.ep_forward(hidden_states, tokens_per_expert)
     else:
         gate_up_weights, down_weights = weights
+        gate_up_bias, down_bias = biases if biases is not None else (None, None)
         experts_computation = fused_experts_computation if fused else eager_experts_computation
-        hidden_states = experts_computation(hidden_states, permute_indices[0], gate_up_weights, down_weights,
-                                        act_fn)
+        hidden_states = experts_computation(
+            hidden_states, permute_indices[0], gate_up_weights, down_weights,
+            act_fn, gate_up_bias=gate_up_bias, down_bias=down_bias
+        )
     hidden_states = alltoall_combine(ep_group, hidden_states, top_k_weights, unpermute_indices, split_sizes)
     return hidden_states
 
@@ -89,17 +96,45 @@ def alltoall_dispatch(ep_group, hidden_states, top_k_index, indices, split_sizes
     return hidden_states, (unpermute_indices1, unpermute_indices2)
 
 
-def eager_experts_computation(hidden_states, split_list, gate_up_weights, down_weights, act_fn):
-    gate, up = eager_grouped_matmul(hidden_states, split_list, gate_up_weights).chunk(2, dim=-1)
+def eager_experts_computation(hidden_states, split_list, gate_up_weights, down_weights, act_fn,
+                              gate_up_bias=None, down_bias=None):
+    gate_up = eager_grouped_matmul(hidden_states, split_list, gate_up_weights)
+    if gate_up_bias is not None:
+        if isinstance(split_list, list):
+            gate_up = gate_up + gate_up_bias.repeat_interleave(
+                torch.tensor(split_list, device=gate_up.device), dim=0)
+        else:
+            gate_up = gate_up + gate_up_bias.repeat_interleave(split_list, dim=0)
+    gate, up = gate_up.chunk(2, dim=-1)
     act = act_fn(gate) * up
     hidden_states = eager_grouped_matmul(act, split_list, down_weights)
+    if down_bias is not None:
+        if isinstance(split_list, list):
+            hidden_states = hidden_states + down_bias.repeat_interleave(
+                torch.tensor(split_list, device=hidden_states.device), dim=0)
+        else:
+            hidden_states = hidden_states + down_bias.repeat_interleave(split_list, dim=0)
     return hidden_states
 
 
-def fused_experts_computation(hidden_states, split_list, gate_up_weights, down_weights, act_fn):
-    gate, up = fused_grouped_matmul(hidden_states, split_list, gate_up_weights).chunk(2, dim=-1)
+def fused_experts_computation(hidden_states, split_list, gate_up_weights, down_weights, act_fn,
+                              gate_up_bias=None, down_bias=None):
+    gate_up = fused_grouped_matmul(hidden_states, split_list, gate_up_weights)
+    if gate_up_bias is not None:
+        if isinstance(split_list, list):
+            gate_up = gate_up + gate_up_bias.repeat_interleave(
+                torch.tensor(split_list, device=gate_up.device), dim=0)
+        else:
+            gate_up = gate_up + gate_up_bias.repeat_interleave(split_list, dim=0)
+    gate, up = gate_up.chunk(2, dim=-1)
     act = act_fn(gate) * up
     hidden_states = fused_grouped_matmul(act, split_list, down_weights)
+    if down_bias is not None:
+        if isinstance(split_list, list):
+            hidden_states = hidden_states + down_bias.repeat_interleave(
+                torch.tensor(split_list, device=hidden_states.device), dim=0)
+        else:
+            hidden_states = hidden_states + down_bias.repeat_interleave(split_list, dim=0)
     return hidden_states
 
 
